@@ -1,0 +1,177 @@
+const http = require('http');
+const { WebSocketServer, WebSocket } = require('ws');
+
+const PORT = process.env.PORT || 10000;
+const WIDTH = 28;
+const HEIGHT = 18;
+const STEP_MS = 115;
+const rooms = new Map();
+const server = http.createServer((req, res) => {
+  if (req.url === '/health') {
+    res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' });
+    return res.end(JSON.stringify({ ok: true, service: 'snake-server', rooms: rooms.size }));
+  }
+  res.writeHead(200, { 'content-type': 'text/plain' });
+  res.end('Snake Server · WebSocket multiplayer is online');
+});
+const wss = new WebSocketServer({ server });
+
+function code() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let value;
+  do { value = Array.from({ length: 5 }, () => chars[Math.random() * chars.length | 0]).join(''); }
+  while (rooms.has(value));
+  return value;
+}
+function send(ws, payload) {
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(payload));
+}
+function broadcast(room, payload) {
+  room.players.forEach(p => send(p.ws, payload));
+}
+function occupied(room, x, y) {
+  return room.players.some(p => p.snake.some(s => s.x === x && s.y === y));
+}
+function spawnFood(room) {
+  let p, tries = 0;
+  do {
+    p = { x: Math.random() * WIDTH | 0, y: Math.random() * HEIGHT | 0 };
+    if (++tries > 500) break;
+  } while (occupied(room, p.x, p.y));
+  return p;
+}
+function makePlayer(ws, name, slot) {
+  const y = Math.floor(HEIGHT / 2) + (slot === 1 ? -3 : 3);
+  const right = slot === 1;
+  const x = right ? 5 : WIDTH - 6;
+  const dir = right ? { x: 1, y: 0 } : { x: -1, y: 0 };
+  return {
+    id: Math.random().toString(36).slice(2, 10),
+    name: String(name || (slot === 1 ? 'Player 1' : 'Player 2')).trim().slice(0, 12) || (slot === 1 ? 'Player 1' : 'Player 2'),
+    color: slot === 1 ? '#38e1ff' : '#ff4f8b',
+    ws, dir, nextDir: dir, score: 0, alive: true,
+    snake: [0, 1, 2].map(i => ({ x: x - dir.x * (2 - i), y }))
+  };
+}
+function publicState(room) {
+  return {
+    type: 'state', room: room.code, status: room.status, width: WIDTH, height: HEIGHT,
+    food: room.food, players: room.players.map(p => ({
+      id: p.id, name: p.name, color: p.color, score: p.score, alive: p.alive, snake: p.snake
+    })),
+    winner: room.winner || null
+  };
+}
+function finish(room, winner, reason) {
+  if (room.status === 'over') return;
+  room.status = 'over'; room.winner = winner ? winner.id : null;
+  room.reason = reason;
+  clearInterval(room.timer); room.timer = null;
+  broadcast(room, { ...publicState(room), reason });
+  room.finishedAt = Date.now();
+}
+function start(room) {
+  if (room.players.length !== 2 || room.status !== 'waiting') return;
+  room.status = 'playing';
+  room.food = spawnFood(room);
+  room.timer = setInterval(() => step(room), STEP_MS);
+  broadcast(room, { ...publicState(room), type: 'start' });
+}
+function step(room) {
+  if (room.status !== 'playing') return;
+  const alive = room.players.filter(p => p.alive);
+  if (alive.length < 2) return finish(room, alive[0] || null, 'Opponent disconnected or crashed.');
+  const proposed = new Map();
+  for (const p of alive) {
+    const d = p.nextDir || p.dir;
+    if (!(d.x === -p.dir.x && d.y === -p.dir.y)) p.dir = d;
+    const h = p.snake[p.snake.length - 1];
+    proposed.set(p.id, { x: h.x + p.dir.x, y: h.y + p.dir.y });
+  }
+  const [a, b] = alive;
+  const na = proposed.get(a.id), nb = proposed.get(b.id);
+  const hits = new Set();
+  for (const p of alive) {
+    const n = proposed.get(p.id);
+    if (n.x < 0 || n.y < 0 || n.x >= WIDTH || n.y >= HEIGHT) hits.add(p.id);
+    const own = p.snake.slice(1);
+    if (own.some(s => s.x === n.x && s.y === n.y)) hits.add(p.id);
+    const other = alive.find(q => q.id !== p.id);
+    if (other && other.snake.some(s => s.x === n.x && s.y === n.y)) hits.add(p.id);
+  }
+  if (na.x === nb.x && na.y === nb.y) { hits.add(a.id); hits.add(b.id); }
+  if (na.x === nb.x && na.y === nb.y + 0 && na.y === nb.y) { hits.add(a.id); hits.add(b.id); }
+  if (hits.size) {
+    alive.forEach(p => { if (hits.has(p.id)) p.alive = false; });
+    const survivors = room.players.filter(p => p.alive);
+    return finish(room, survivors.length === 1 ? survivors[0] : null, survivors.length ? 'The other snake crashed.' : 'Both snakes crashed!');
+  }
+  for (const p of alive) {
+    const n = proposed.get(p.id);
+    p.snake.push(n);
+    if (n.x === room.food.x && n.y === room.food.y) {
+      p.score++;
+      room.food = spawnFood(room);
+    } else p.snake.shift();
+  }
+  broadcast(room, publicState(room));
+}
+function removePlayer(p) {
+  const room = [...rooms.values()].find(r => r.players.includes(p));
+  if (!room) return;
+  room.players = room.players.filter(q => q !== p);
+  if (room.status === 'playing') {
+    const survivor = room.players.find(q => q.alive);
+    finish(room, survivor || null, 'Opponent disconnected.');
+  } else if (room.status === 'waiting') {
+    rooms.delete(room.code);
+  } else if (!room.players.length) rooms.delete(room.code);
+}
+
+wss.on('connection', ws => {
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
+  ws.on('message', raw => {
+    let msg;
+    try { msg = JSON.parse(raw.toString()); } catch { return send(ws, { type: 'error', message: 'Invalid message.' }); }
+    if (msg.type === 'create') {
+      if (ws.player) return;
+      const room = { code: code(), status: 'waiting', players: [], food: null, winner: null, timer: null };
+      const player = makePlayer(ws, msg.name, 1);
+      room.players.push(player); ws.player = player; rooms.set(room.code, room);
+      send(ws, { type: 'created', room: room.code, playerId: player.id });
+      broadcast(room, publicState(room));
+      return;
+    }
+    if (msg.type === 'join') {
+      if (ws.player) return;
+      const room = rooms.get(String(msg.room || '').toUpperCase());
+      if (!room || room.status !== 'waiting' || room.players.length !== 1) return send(ws, { type: 'error', message: 'Room not found or already full. Check the code.' });
+      const player = makePlayer(ws, msg.name, 2);
+      room.players.push(player); ws.player = player;
+      send(ws, { type: 'joined', room: room.code, playerId: player.id });
+      start(room);
+      return;
+    }
+    if (msg.type === 'direction' && ws.player) {
+      const d = msg.direction || {};
+      if (Math.abs(d.x) + Math.abs(d.y) !== 1) return;
+      ws.player.nextDir = { x: d.x, y: d.y };
+      return;
+    }
+    if (msg.type === 'leave' && ws.player) {
+      const p = ws.player; ws.player = null; removePlayer(p); return;
+    }
+  });
+  ws.on('close', () => { if (ws.player) removePlayer(ws.player); });
+  ws.on('error', () => { if (ws.player) removePlayer(ws.player); });
+});
+const heartbeat = setInterval(() => {
+  wss.clients.forEach(ws => {
+    if (!ws.isAlive) return ws.terminate();
+    ws.isAlive = false; ws.ping();
+  });
+  for (const [key, room] of rooms) if (room.status === 'over' && Date.now() - (room.finishedAt || Date.now()) > 300000) rooms.delete(key);
+}, 30000);
+server.listen(PORT, '0.0.0.0', () => console.log('Snake server listening on ' + PORT));
+process.on('SIGTERM', () => { clearInterval(heartbeat); rooms.forEach(r => clearInterval(r.timer)); server.close(); });
