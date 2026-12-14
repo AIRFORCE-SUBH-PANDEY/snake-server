@@ -2,9 +2,9 @@ const http = require('http');
 const { WebSocketServer, WebSocket } = require('ws');
 
 const PORT = process.env.PORT || 10000;
-const WIDTH = 28;
-const HEIGHT = 18;
-const STEP_MS = 115;
+const WIDTH = 40;
+const HEIGHT = 26;
+const STEP_MS = 140;
 const rooms = new Map();
 const server = http.createServer((req, res) => {
   if (req.url === '/health') {
@@ -93,14 +93,25 @@ function step(room) {
   const hits = new Set();
   for (const p of alive) {
     const n = proposed.get(p.id);
-    if (n.x < 0 || n.y < 0 || n.x >= WIDTH || n.y >= HEIGHT) hits.add(p.id);
-    const own = p.snake.slice(1);
-    if (own.some(s => s.x === n.x && s.y === n.y)) hits.add(p.id);
+    // Multiplayer wraps at the edges so a wall cannot end a round abruptly.
+    n.x = (n.x + WIDTH) % WIDTH;
+    n.y = (n.y + HEIGHT) % HEIGHT;
+    const grows = n.x === room.food.x && n.y === room.food.y;
+    const ownBody = grows ? p.snake : p.snake.slice(1);
+    if (ownBody.some(s => s.x === n.x && s.y === n.y)) hits.add(p.id);
     const other = alive.find(q => q.id !== p.id);
-    if (other && other.snake.some(s => s.x === n.x && s.y === n.y)) hits.add(p.id);
+    if (other) {
+      const otherNext = proposed.get(other.id);
+      const otherGrows = otherNext && otherNext.x === room.food.x && otherNext.y === room.food.y;
+      const otherBody = otherGrows ? other.snake : other.snake.slice(1);
+      if (otherBody.some(s => s.x === n.x && s.y === n.y)) hits.add(p.id);
+    }
   }
-  if (na.x === nb.x && na.y === nb.y) { hits.add(a.id); hits.add(b.id); }
-  if (na.x === nb.x && na.y === nb.y + 0 && na.y === nb.y) { hits.add(a.id); hits.add(b.id); }
+  if ((na.x === nb.x && na.y === nb.y) ||
+      (na.x === b.snake[b.snake.length-1].x && na.y === b.snake[b.snake.length-1].y &&
+       nb.x === a.snake[a.snake.length-1].x && nb.y === a.snake[a.snake.length-1].y)) {
+    hits.add(a.id); hits.add(b.id);
+  }
   if (hits.size) {
     alive.forEach(p => { if (hits.has(p.id)) p.alive = false; });
     const survivors = room.players.filter(p => p.alive);
