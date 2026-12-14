@@ -237,7 +237,7 @@ wss.on('connection', ws => {
     if (msg.type === 'create') {
       if (ws.player) return;
       const room = { code: code(), status: 'waiting', hostId: null, mode: msg.mode === 'friendly' ? 'friendly' : 'classic', players: [], food: null, winner: null, timer: null };
-      const player = makePlayer(ws, msg.name, 1);
+      const player = makePlayer(ws, msg.name, 0);
       room.players.push(player); room.hostId=player.id; ws.player = player; rooms.set(room.code, room);
       send(ws, { type: 'created', room: room.code, playerId: player.id });
       broadcast(room, publicState(room));
