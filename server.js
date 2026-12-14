@@ -23,15 +23,15 @@ function neonBroadcast(room, payload) {
 }
 function neonPublic(room, type = 'neon-state') {
   return { type, room: room.code, status: room.status, seed: room.seed, startAt: room.startAt || null,
-    players: room.players.map(p => ({ id:p.id, name:p.name, lane:p.lane, score:p.score, alive:p.alive, finished:p.finished })) };
+    hostId: room.hostId, maxPlayers: 8, players: room.players.map(p => ({ id:p.id, name:p.name, lane:p.lane, score:p.score, alive:p.alive, finished:p.finished })) };
 }
 function neonFinishIfReady(room) {
-  if (room.status !== 'playing' || !room.players.every(p => p.finished || !p.alive)) return;
+  if (room.status !== 'playing' || !room.players.some(p => p.finished || !p.alive)) return;
   room.status = 'over';
-  const ranked = [...room.players].sort((a,b) => b.score-a.score);
-  const winner = ranked.length === 2 && ranked[0].score !== ranked[1].score ? ranked[0].id : null;
-  neonBroadcast(room, { ...neonPublic(room, 'neon-result'), winner,
-    reason: winner ? ranked[0].name + ' wins!' : 'It is a draw!' });
+  const eligible = room.players.filter(p => p.alive && !p.finished).sort((a,b) => b.score-a.score);
+  const winner = eligible[0] || null;
+  neonBroadcast(room, { ...neonPublic(room, 'neon-result'), winner: winner?.id || null,
+    reason: winner ? winner.name + ' wins!' : 'No survivors — draw!' });
   room.finishedAt = Date.now();
 }
 function neonRemove(p) {
@@ -89,22 +89,22 @@ function spawnFood(room) {
   return p;
 }
 function makePlayer(ws, name, slot) {
-  const y = Math.floor(HEIGHT / 2) + (slot === 1 ? -3 : 3);
-  const right = slot === 1;
-  const x = right ? 5 : WIDTH - 6;
-  const dir = right ? { x: 1, y: 0 } : { x: -1, y: 0 };
+  const row = 4 + Math.floor(slot / 2) * 8;
+  const left = slot % 2 === 0;
+  const x = left ? 5 : WIDTH - 6;
+  const dir = left ? { x: 1, y: 0 } : { x: -1, y: 0 };
   return {
     id: Math.random().toString(36).slice(2, 10),
-    name: String(name || (slot === 1 ? 'Player 1' : 'Player 2')).trim().slice(0, 12) || (slot === 1 ? 'Player 1' : 'Player 2'),
-    color: slot === 1 ? '#38e1ff' : '#ff4f8b',
+    name: String(name || ('Player ' + (slot + 1))).trim().slice(0, 12) || ('Player ' + (slot + 1)),
+    color: ['#38e1ff','#ff4f8b','#5df2a6','#ffc93c','#b58cff','#ff914d','#53d6ff','#ff6f91'][slot % 8],
     ws, dir, nextDir: dir, score: 0, alive: true,
-    snake: [0, 1, 2].map(i => ({ x: x - dir.x * (2 - i), y }))
+    snake: [0, 1, 2].map(i => ({ x: x - dir.x * (2 - i), y: row }))
   };
 }
 function publicState(room) {
   return {
     type: 'state', room: room.code, status: room.status, mode: room.mode || 'classic', width: WIDTH, height: HEIGHT,
-    food: room.food, players: room.players.map(p => ({
+    food: room.food, hostId: room.hostId, maxPlayers: 8, players: room.players.map(p => ({
       id: p.id, name: p.name, color: p.color, score: p.score, alive: p.alive, snake: p.snake
     })),
     winner: room.winner || null
@@ -119,7 +119,7 @@ function finish(room, winner, reason) {
   room.finishedAt = Date.now();
 }
 function start(room) {
-  if (room.players.length !== 2 || room.status !== 'waiting') return;
+  if (room.players.length < 2 || room.status !== 'waiting') return;
   room.status = 'playing';
   room.food = spawnFood(room);
   room.timer = setInterval(() => step(room), STEP_MS);
@@ -128,66 +128,61 @@ function start(room) {
 function step(room) {
   if (room.status !== 'playing') return;
   const alive = room.players.filter(p => p.alive);
-  if (alive.length < 2) return finish(room, alive[0] || null, 'Opponent disconnected or crashed.');
-  const proposed = new Map();
+  if (alive.length < 2) return finish(room, alive.sort((a,b)=>b.score-a.score)[0] || null, 'Not enough active players.');
+  const proposed = new Map(), grows = new Map();
   for (const p of alive) {
     const d = p.nextDir || p.dir;
     if (!(d.x === -p.dir.x && d.y === -p.dir.y)) p.dir = d;
     const h = p.snake[p.snake.length - 1];
-    proposed.set(p.id, { x: h.x + p.dir.x, y: h.y + p.dir.y });
+    const n = { x: (h.x + p.dir.x + WIDTH) % WIDTH, y: (h.y + p.dir.y + HEIGHT) % HEIGHT };
+    proposed.set(p.id, n); grows.set(p.id, n.x === room.food.x && n.y === room.food.y);
   }
-  const [a, b] = alive;
-  const na = proposed.get(a.id), nb = proposed.get(b.id);
   const hits = new Set();
   for (const p of alive) {
     const n = proposed.get(p.id);
-    // Multiplayer wraps at the edges so a wall cannot end a round abruptly.
-    n.x = (n.x + WIDTH) % WIDTH;
-    n.y = (n.y + HEIGHT) % HEIGHT;
-    const grows = n.x === room.food.x && n.y === room.food.y;
-    const ownBody = grows ? p.snake : p.snake.slice(1);
-    if (ownBody.some(s => s.x === n.x && s.y === n.y)) hits.add(p.id);
-    const other = alive.find(q => q.id !== p.id);
-    if (other && room.mode !== 'friendly') {
-      const otherNext = proposed.get(other.id);
-      const otherGrows = otherNext && otherNext.x === room.food.x && otherNext.y === room.food.y;
-      const otherBody = otherGrows ? other.snake : other.snake.slice(1);
-      if (otherBody.some(s => s.x === n.x && s.y === n.y)) hits.add(p.id);
+    const ownBody = grows.get(p.id) ? p.snake : p.snake.slice(1);
+    if (ownBody.some(seg => seg.x === n.x && seg.y === n.y)) hits.add(p.id);
+    for (const other of alive) {
+      if (other.id === p.id) continue;
+      const body = grows.get(other.id) ? other.snake : other.snake.slice(1);
+      if (body.some(seg => seg.x === n.x && seg.y === n.y)) hits.add(p.id);
     }
   }
-  if (room.mode !== 'friendly' &&
-      ((na.x === nb.x && na.y === nb.y) ||
-       (na.x === b.snake[b.snake.length-1].x && na.y === b.snake[b.snake.length-1].y &&
-        nb.x === a.snake[a.snake.length-1].x && nb.y === a.snake[a.snake.length-1].y))) {
-    hits.add(a.id); hits.add(b.id);
+  for (let i = 0; i < alive.length; i++) for (let j = i + 1; j < alive.length; j++) {
+    const a = alive[i], b = alive[j], na = proposed.get(a.id), nb = proposed.get(b.id);
+    const ah = a.snake[a.snake.length - 1], bh = b.snake[b.snake.length - 1];
+    if ((na.x === nb.x && na.y === nb.y) ||
+        (na.x === bh.x && na.y === bh.y && nb.x === ah.x && nb.y === ah.y)) {
+      hits.add(a.id); hits.add(b.id);
+    }
   }
   if (hits.size) {
     alive.forEach(p => { if (hits.has(p.id)) p.alive = false; });
-    const survivors = room.players.filter(p => p.alive);
-    return finish(room, survivors.length === 1 ? survivors[0] : null, survivors.length ? 'The other snake crashed.' : 'Both snakes crashed!');
+    const survivors = room.players.filter(p => p.alive).sort((a,b)=>b.score-a.score);
+    return finish(room, survivors[0] || null, survivors.length ? 'A player crashed — match over.' : 'All players crashed!');
   }
+  let foodClaimed = false;
   for (const p of alive) {
-    const n = proposed.get(p.id);
-    p.snake.push(n);
-    if (n.x === room.food.x && n.y === room.food.y) {
-      p.score++;
-      room.food = spawnFood(room);
-    } else p.snake.shift();
+    const n = proposed.get(p.id); p.snake.push(n);
+    if (grows.get(p.id) && !foodClaimed) { p.score++; foodClaimed = true; room.food = spawnFood(room); }
+    else p.snake.shift();
   }
   broadcast(room, publicState(room));
 }
 function removePlayer(p) {
   const room = [...rooms.values()].find(r => r.players.includes(p));
-  if (!room) return;
-  room.players = room.players.filter(q => q !== p);
+  if (!room || p.disconnected) return;
+  p.disconnected = true; p.alive = false; p.ws = null;
   if (room.status === 'playing') {
-    const survivor = room.players.find(q => q.alive);
-    finish(room, survivor || null, 'Opponent disconnected.');
+    const survivor = room.players.filter(q => q.alive).sort((a,b)=>b.score-a.score)[0] || null;
+    finish(room, survivor, 'A player disconnected — match over.');
   } else if (room.status === 'waiting') {
-    rooms.delete(room.code);
-  } else if (!room.players.length) rooms.delete(room.code);
+    room.players = room.players.filter(q => q !== p);
+    if (!room.players.length) rooms.delete(room.code);
+    else if (room.hostId === p.id) room.hostId = room.players[0].id;
+    broadcast(room, publicState(room));
+  } else if (room.status === 'over' && room.players.every(q => q.disconnected)) rooms.delete(room.code);
 }
-
 wss.on('connection', ws => {
   ws.isAlive = true;
   ws.on('pong', () => { ws.isAlive = true; });
@@ -196,9 +191,9 @@ wss.on('connection', ws => {
     try { msg = JSON.parse(raw.toString()); } catch { return send(ws, { type: 'error', message: 'Invalid message.' }); }
     if (msg.type === 'neon-create') {
       if (ws.neonPlayer) return;
-      const room = { code: neonCode(), status: 'waiting', seed: Math.floor(Math.random()*999999), startAt: null, players: [] };
+      const room = { code: neonCode(), status: 'waiting', hostId: null, seed: Math.floor(Math.random()*999999), startAt: null, players: [] };
       const p = { id: Math.random().toString(36).slice(2,10), ws, name: String(msg.name||'Player 1').slice(0,14), lane:1, score:0, alive:true, finished:false };
-      room.players.push(p); ws.neonPlayer=p; neonRooms.set(room.code,room);
+      room.players.push(p); room.hostId=p.id; ws.neonPlayer=p; neonRooms.set(room.code,room);
       neonSend(ws,{type:'neon-created',room:room.code,playerId:p.id,seed:room.seed});
       neonBroadcast(room,neonPublic(room));
       return;
@@ -206,9 +201,15 @@ wss.on('connection', ws => {
     if (msg.type === 'neon-join') {
       if (ws.neonPlayer) return;
       const room=neonRooms.get(String(msg.room||'').toUpperCase());
-      if(!room||room.status!=='waiting'||room.players.length!==1) return neonSend(ws,{type:'error',message:'Neon Run room not found or already full.'});
-      const p={id:Math.random().toString(36).slice(2,10),ws,name:String(msg.name||'Player 2').slice(0,14),lane:1,score:0,alive:true,finished:false};
-      room.players.push(p); ws.neonPlayer=p; neonSend(ws,{type:'neon-joined',room:room.code,playerId:p.id}); room.status='playing'; room.startAt=Date.now()+2500;
+      if(!room||room.status!=='waiting'||room.players.length>=8) return neonSend(ws,{type:'error',message:'Neon Run room not found or full (8 players max).'});
+      const p={id:Math.random().toString(36).slice(2,10),ws,name:String(msg.name||('Player '+(room.players.length+1))).slice(0,14),lane:1,score:0,alive:true,finished:false};
+      room.players.push(p); ws.neonPlayer=p; neonSend(ws,{type:'neon-joined',room:room.code,playerId:p.id}); neonBroadcast(room,neonPublic(room));
+      return;
+    }
+    if (msg.type === 'neon-start' && ws.neonPlayer) {
+      const p=ws.neonPlayer, room=[...neonRooms.values()].find(r=>r.players.includes(p));
+      if(!room || room.hostId!==p.id || room.status!=='waiting' || room.players.length<2) return neonSend(ws,{type:'error',message:'Host can start when at least 2 players have joined.'});
+      room.status='playing'; room.startAt=Date.now()+2500;
       neonBroadcast(room,{...neonPublic(room,'neon-start')});
       return;
     }
@@ -235,9 +236,9 @@ wss.on('connection', ws => {
     }
     if (msg.type === 'create') {
       if (ws.player) return;
-      const room = { code: code(), status: 'waiting', mode: msg.mode === 'friendly' ? 'friendly' : 'classic', players: [], food: null, winner: null, timer: null };
+      const room = { code: code(), status: 'waiting', hostId: null, mode: msg.mode === 'friendly' ? 'friendly' : 'classic', players: [], food: null, winner: null, timer: null };
       const player = makePlayer(ws, msg.name, 1);
-      room.players.push(player); ws.player = player; rooms.set(room.code, room);
+      room.players.push(player); room.hostId=player.id; ws.player = player; rooms.set(room.code, room);
       send(ws, { type: 'created', room: room.code, playerId: player.id });
       broadcast(room, publicState(room));
       return;
@@ -245,10 +246,16 @@ wss.on('connection', ws => {
     if (msg.type === 'join') {
       if (ws.player) return;
       const room = rooms.get(String(msg.room || '').toUpperCase());
-      if (!room || room.status !== 'waiting' || room.players.length !== 1) return send(ws, { type: 'error', message: 'Room not found or already full. Check the code.' });
-      const player = makePlayer(ws, msg.name, 2);
+      if (!room || room.status !== 'waiting' || room.players.length >= 8) return send(ws, { type: 'error', message: 'Room not found or full (8 players max). Check the code.' });
+      const player = makePlayer(ws, msg.name, room.players.length);
       room.players.push(player); ws.player = player;
       send(ws, { type: 'joined', room: room.code, playerId: player.id });
+      broadcast(room, publicState(room));
+      return;
+    }
+    if (msg.type === 'start' && ws.player) {
+      const p=ws.player, room=[...rooms.values()].find(r=>r.players.includes(p));
+      if(!room || room.hostId!==p.id || room.status!=='waiting' || room.players.length<2) return send(ws,{type:'error',message:'Host can start when at least 2 players have joined.'});
       start(room);
       return;
     }
