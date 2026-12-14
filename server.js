@@ -36,12 +36,15 @@ function neonFinishIfReady(room) {
 }
 function neonRemove(p) {
   const room = [...neonRooms.values()].find(r => r.players.includes(p));
-  if (!room) return;
-  room.players = room.players.filter(q => q !== p);
-  if (room.status === 'playing') {
-    room.status = 'over';
-    neonBroadcast(room, { ...neonPublic(room, 'neon-result'), winner: room.players[0]?.id || null, reason: 'Opponent disconnected.' });
-  } else if (!room.players.length || room.status === 'waiting') neonRooms.delete(room.code);
+  if (!room || p.disconnected) return;
+  p.disconnected = true; p.alive = false; p.finished = true; p.ws = null;
+  if (room.status === 'playing') neonFinishIfReady(room);
+  else if (room.status === 'waiting') {
+    room.players = room.players.filter(q => q !== p);
+    if (!room.players.length) neonRooms.delete(room.code);
+    else if (room.hostId === p.id) room.hostId = room.players[0].id;
+    neonBroadcast(room, neonPublic(room));
+  } else if (room.status === 'over' && room.players.every(q => q.disconnected)) neonRooms.delete(room.code);
 }
 
 const server = http.createServer((req, res) => {
