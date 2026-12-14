@@ -47,10 +47,17 @@ function neonRemove(p) {
 const server = http.createServer((req, res) => {
   if (req.url === '/health') {
     res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' });
-    return res.end(JSON.stringify({ ok: true, service: 'snake-server', rooms: rooms.size }));
+    return res.end(JSON.stringify({
+      ok: true,
+      service: 'shared-game-server',
+      games: ['snake', 'neon-run'],
+      snakeRooms: rooms.size,
+      neonRooms: neonRooms.size,
+      websocket: 'online'
+    }));
   }
   res.writeHead(200, { 'content-type': 'text/plain' });
-  res.end('Snake Server · WebSocket multiplayer is online');
+  res.end('Shared Game Server · Snake + Neon Run WebSocket multiplayer is online');
 });
 const wss = new WebSocketServer({ server });
 
