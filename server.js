@@ -55,7 +55,7 @@ function makePlayer(ws, name, slot) {
 }
 function publicState(room) {
   return {
-    type: 'state', room: room.code, status: room.status, width: WIDTH, height: HEIGHT,
+    type: 'state', room: room.code, status: room.status, mode: room.mode || 'classic', width: WIDTH, height: HEIGHT,
     food: room.food, players: room.players.map(p => ({
       id: p.id, name: p.name, color: p.color, score: p.score, alive: p.alive, snake: p.snake
     })),
@@ -100,16 +100,17 @@ function step(room) {
     const ownBody = grows ? p.snake : p.snake.slice(1);
     if (ownBody.some(s => s.x === n.x && s.y === n.y)) hits.add(p.id);
     const other = alive.find(q => q.id !== p.id);
-    if (other) {
+    if (other && room.mode !== 'friendly') {
       const otherNext = proposed.get(other.id);
       const otherGrows = otherNext && otherNext.x === room.food.x && otherNext.y === room.food.y;
       const otherBody = otherGrows ? other.snake : other.snake.slice(1);
       if (otherBody.some(s => s.x === n.x && s.y === n.y)) hits.add(p.id);
     }
   }
-  if ((na.x === nb.x && na.y === nb.y) ||
-      (na.x === b.snake[b.snake.length-1].x && na.y === b.snake[b.snake.length-1].y &&
-       nb.x === a.snake[a.snake.length-1].x && nb.y === a.snake[a.snake.length-1].y)) {
+  if (room.mode !== 'friendly' &&
+      ((na.x === nb.x && na.y === nb.y) ||
+       (na.x === b.snake[b.snake.length-1].x && na.y === b.snake[b.snake.length-1].y &&
+        nb.x === a.snake[a.snake.length-1].x && nb.y === a.snake[a.snake.length-1].y))) {
     hits.add(a.id); hits.add(b.id);
   }
   if (hits.size) {
@@ -147,7 +148,7 @@ wss.on('connection', ws => {
     try { msg = JSON.parse(raw.toString()); } catch { return send(ws, { type: 'error', message: 'Invalid message.' }); }
     if (msg.type === 'create') {
       if (ws.player) return;
-      const room = { code: code(), status: 'waiting', players: [], food: null, winner: null, timer: null };
+      const room = { code: code(), status: 'waiting', mode: msg.mode === 'friendly' ? 'friendly' : 'classic', players: [], food: null, winner: null, timer: null };
       const player = makePlayer(ws, msg.name, 1);
       room.players.push(player); ws.player = player; rooms.set(room.code, room);
       send(ws, { type: 'created', room: room.code, playerId: player.id });
