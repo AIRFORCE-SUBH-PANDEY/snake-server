@@ -6,6 +6,44 @@ const WIDTH = 40;
 const HEIGHT = 36;
 const STEP_MS = 110;
 const rooms = new Map();
+
+const neonRooms = new Map();
+function neonCode() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let value;
+  do { value = Array.from({ length: 5 }, () => chars[Math.random() * chars.length | 0]).join(''); }
+  while (neonRooms.has(value));
+  return value;
+}
+function neonSend(ws, payload) {
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(payload));
+}
+function neonBroadcast(room, payload) {
+  room.players.forEach(p => neonSend(p.ws, payload));
+}
+function neonPublic(room, type = 'neon-state') {
+  return { type, room: room.code, status: room.status, seed: room.seed, startAt: room.startAt || null,
+    players: room.players.map(p => ({ id:p.id, name:p.name, lane:p.lane, score:p.score, alive:p.alive, finished:p.finished })) };
+}
+function neonFinishIfReady(room) {
+  if (room.status !== 'playing' || !room.players.every(p => p.finished || !p.alive)) return;
+  room.status = 'over';
+  const ranked = [...room.players].sort((a,b) => b.score-a.score);
+  const winner = ranked.length === 2 && ranked[0].score !== ranked[1].score ? ranked[0].id : null;
+  neonBroadcast(room, { ...neonPublic(room, 'neon-result'), winner,
+    reason: winner ? ranked[0].name + ' wins!' : 'It is a draw!' });
+  room.finishedAt = Date.now();
+}
+function neonRemove(p) {
+  const room = [...neonRooms.values()].find(r => r.players.includes(p));
+  if (!room) return;
+  room.players = room.players.filter(q => q !== p);
+  if (room.status === 'playing') {
+    room.status = 'over';
+    neonBroadcast(room, { ...neonPublic(room, 'neon-result'), winner: room.players[0]?.id || null, reason: 'Opponent disconnected.' });
+  } else if (!room.players.length || room.status === 'waiting') neonRooms.delete(room.code);
+}
+
 const server = http.createServer((req, res) => {
   if (req.url === '/health') {
     res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' });
@@ -146,6 +184,45 @@ wss.on('connection', ws => {
   ws.on('message', raw => {
     let msg;
     try { msg = JSON.parse(raw.toString()); } catch { return send(ws, { type: 'error', message: 'Invalid message.' }); }
+    if (msg.type === 'neon-create') {
+      if (ws.neonPlayer) return;
+      const room = { code: neonCode(), status: 'waiting', seed: Math.floor(Math.random()*999999), startAt: null, players: [] };
+      const p = { id: Math.random().toString(36).slice(2,10), ws, name: String(msg.name||'Player 1').slice(0,14), lane:1, score:0, alive:true, finished:false };
+      room.players.push(p); ws.neonPlayer=p; neonRooms.set(room.code,room);
+      neonSend(ws,{type:'neon-created',room:room.code,playerId:p.id,seed:room.seed});
+      neonBroadcast(room,neonPublic(room));
+      return;
+    }
+    if (msg.type === 'neon-join') {
+      if (ws.neonPlayer) return;
+      const room=neonRooms.get(String(msg.room||'').toUpperCase());
+      if(!room||room.status!=='waiting'||room.players.length!==1) return neonSend(ws,{type:'error',message:'Neon Run room not found or already full.'});
+      const p={id:Math.random().toString(36).slice(2,10),ws,name:String(msg.name||'Player 2').slice(0,14),lane:1,score:0,alive:true,finished:false};
+      room.players.push(p); ws.neonPlayer=p; room.status='playing'; room.startAt=Date.now()+2500;
+      neonBroadcast(room,{...neonPublic(room,'neon-start')});
+      return;
+    }
+    if (msg.type === 'neon-update' && ws.neonPlayer) {
+      const p=ws.neonPlayer, room=[...neonRooms.values()].find(r=>r.players.includes(p));
+      if(!room||room.status!=='playing') return;
+      p.lane=Math.max(0,Math.min(2,Number(msg.lane)||0));
+      p.score=Math.max(0,Math.floor(Number(msg.score)||0));
+      p.alive=msg.alive!==false;
+      neonBroadcast(room,neonPublic(room));
+      neonFinishIfReady(room);
+      return;
+    }
+    if (msg.type === 'neon-finish' && ws.neonPlayer) {
+      const p=ws.neonPlayer, room=[...neonRooms.values()].find(r=>r.players.includes(p));
+      if(!room) return;
+      p.finished=true; p.alive=false; p.score=Math.max(0,Math.floor(Number(msg.score)||0));
+      neonBroadcast(room,neonPublic(room));
+      neonFinishIfReady(room);
+      return;
+    }
+    if (msg.type === 'neon-leave' && ws.neonPlayer) {
+      const p=ws.neonPlayer; ws.neonPlayer=null; neonRemove(p); return;
+    }
     if (msg.type === 'create') {
       if (ws.player) return;
       const room = { code: code(), status: 'waiting', mode: msg.mode === 'friendly' ? 'friendly' : 'classic', players: [], food: null, winner: null, timer: null };
@@ -175,8 +252,8 @@ wss.on('connection', ws => {
       const p = ws.player; ws.player = null; removePlayer(p); return;
     }
   });
-  ws.on('close', () => { if (ws.player) removePlayer(ws.player); });
-  ws.on('error', () => { if (ws.player) removePlayer(ws.player); });
+  ws.on('close', () => { if (ws.player) removePlayer(ws.player); if (ws.neonPlayer) neonRemove(ws.neonPlayer); });
+  ws.on('error', () => { if (ws.player) removePlayer(ws.player); if (ws.neonPlayer) neonRemove(ws.neonPlayer); });
 });
 const heartbeat = setInterval(() => {
   wss.clients.forEach(ws => {
@@ -184,6 +261,7 @@ const heartbeat = setInterval(() => {
     ws.isAlive = false; ws.ping();
   });
   for (const [key, room] of rooms) if (room.status === 'over' && Date.now() - (room.finishedAt || Date.now()) > 300000) rooms.delete(key);
+  for (const [key, room] of neonRooms) if (room.status === 'over' && Date.now() - (room.finishedAt || Date.now()) > 300000) neonRooms.delete(key);
 }, 30000);
 server.listen(PORT, '0.0.0.0', () => console.log('Snake server listening on ' + PORT));
 process.on('SIGTERM', () => { clearInterval(heartbeat); rooms.forEach(r => clearInterval(r.timer)); server.close(); });
