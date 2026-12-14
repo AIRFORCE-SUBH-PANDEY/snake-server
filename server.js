@@ -3,8 +3,8 @@ const { WebSocketServer, WebSocket } = require('ws');
 
 const PORT = process.env.PORT || 10000;
 const WIDTH = 40;
-const HEIGHT = 26;
-const STEP_MS = 140;
+const HEIGHT = 36;
+const STEP_MS = 110;
 const rooms = new Map();
 const server = http.createServer((req, res) => {
   if (req.url === '/health') {
