@@ -142,18 +142,22 @@ function step(room) {
     const n = proposed.get(p.id);
     const ownBody = grows.get(p.id) ? p.snake : p.snake.slice(1);
     if (ownBody.some(seg => seg.x === n.x && seg.y === n.y)) hits.add(p.id);
-    for (const other of alive) {
-      if (other.id === p.id) continue;
-      const body = grows.get(other.id) ? other.snake : other.snake.slice(1);
-      if (body.some(seg => seg.x === n.x && seg.y === n.y)) hits.add(p.id);
+    if (room.mode !== 'friendly') {
+      for (const other of alive) {
+        if (other.id === p.id) continue;
+        const body = grows.get(other.id) ? other.snake : other.snake.slice(1);
+        if (body.some(seg => seg.x === n.x && seg.y === n.y)) hits.add(p.id);
+      }
     }
   }
-  for (let i = 0; i < alive.length; i++) for (let j = i + 1; j < alive.length; j++) {
-    const a = alive[i], b = alive[j], na = proposed.get(a.id), nb = proposed.get(b.id);
-    const ah = a.snake[a.snake.length - 1], bh = b.snake[b.snake.length - 1];
-    if ((na.x === nb.x && na.y === nb.y) ||
-        (na.x === bh.x && na.y === bh.y && nb.x === ah.x && nb.y === ah.y)) {
-      hits.add(a.id); hits.add(b.id);
+  if (room.mode !== 'friendly') {
+    for (let i = 0; i < alive.length; i++) for (let j = i + 1; j < alive.length; j++) {
+      const a = alive[i], b = alive[j], na = proposed.get(a.id), nb = proposed.get(b.id);
+      const ah = a.snake[a.snake.length - 1], bh = b.snake[b.snake.length - 1];
+      if ((na.x === nb.x && na.y === nb.y) ||
+          (na.x === bh.x && na.y === bh.y && nb.x === ah.x && nb.y === ah.y)) {
+        hits.add(a.id); hits.add(b.id);
+      }
     }
   }
   if (hits.size) {
