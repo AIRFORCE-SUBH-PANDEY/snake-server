@@ -259,7 +259,7 @@ wss.on('connection', ws => {
       const p=ws.chessPlayer,room=[...chessRooms.values()].find(r=>r.players.includes(p));
       if(!room||room.status!=='playing')return;
       room.status='over';room.finishedAt=Date.now();
-      const winner=msg.draw?null:room.players.find(x=>x.id!==p.id);
+      const winner=msg.draw?null:room.players.find(x=>x.id===String(msg.winnerId||''));
       chessBroadcast(room,{...chessPublic(room,'chess-result'),winner:winner?.id||null,reason:String(msg.reason||'Game finished.').slice(0,100)});return;
     }
     if (msg.type === 'chess-leave' && ws.chessPlayer) {
