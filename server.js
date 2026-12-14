@@ -198,7 +198,7 @@ wss.on('connection', ws => {
       const room=neonRooms.get(String(msg.room||'').toUpperCase());
       if(!room||room.status!=='waiting'||room.players.length!==1) return neonSend(ws,{type:'error',message:'Neon Run room not found or already full.'});
       const p={id:Math.random().toString(36).slice(2,10),ws,name:String(msg.name||'Player 2').slice(0,14),lane:1,score:0,alive:true,finished:false};
-      room.players.push(p); ws.neonPlayer=p; room.status='playing'; room.startAt=Date.now()+2500;
+      room.players.push(p); ws.neonPlayer=p; neonSend(ws,{type:'neon-joined',room:room.code,playerId:p.id}); room.status='playing'; room.startAt=Date.now()+2500;
       neonBroadcast(room,{...neonPublic(room,'neon-start')});
       return;
     }
