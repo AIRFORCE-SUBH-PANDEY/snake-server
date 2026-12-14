@@ -8,6 +8,34 @@ const STEP_MS = 110;
 const rooms = new Map();
 
 const neonRooms = new Map();
+const chessRooms = new Map();
+
+function chessCode() {
+  const chars='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let value; do { value=Array.from({length:5},()=>chars[Math.random()*chars.length|0]).join(''); } while(chessRooms.has(value));
+  return value;
+}
+function chessSend(ws,payload){ if(ws&&ws.readyState===WebSocket.OPEN) ws.send(JSON.stringify(payload)); }
+function chessPublic(room,type='chess-state'){
+  return {type,room:room.code,status:room.status,hostId:room.hostId,ply:room.ply,turn:room.turn,
+    players:room.players.map(p=>({id:p.id,name:p.name,color:p.color,connected:!!p.ws}))};
+}
+function chessBroadcast(room,payload,exceptId=null){room.players.forEach(p=>{if(p.id!==exceptId)chessSend(p.ws,payload)});}
+function chessRemove(p){
+  const room=[...chessRooms.values()].find(r=>r.players.includes(p));
+  if(!room||p.disconnected)return;
+  p.disconnected=true;p.ws=null;
+  if(room.status==='playing'){
+    room.status='over';room.finishedAt=Date.now();
+    chessBroadcast(room,{...chessPublic(room,'chess-result'),winner:room.players.find(x=>x.id!==p.id)?.id||null,reason:p.name+' disconnected — opponent wins.'});
+  }else{
+    room.players=room.players.filter(x=>x!==p);
+    if(!room.players.length)chessRooms.delete(room.code);
+    else if(room.hostId===p.id)room.hostId=room.players[0].id;
+    chessBroadcast(room,chessPublic(room));
+  }
+}
+
 function neonCode() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   let value;
@@ -53,14 +81,15 @@ const server = http.createServer((req, res) => {
     return res.end(JSON.stringify({
       ok: true,
       service: 'shared-game-server',
-      games: ['snake', 'neon-run'],
+      games: ['snake', 'neon-run', 'nostalgic-chess'],
       snakeRooms: rooms.size,
       neonRooms: neonRooms.size,
+      chessRooms: chessRooms.size,
       websocket: 'online'
     }));
   }
   res.writeHead(200, { 'content-type': 'text/plain' });
-  res.end('Shared Game Server · Snake + Neon Run WebSocket multiplayer is online');
+  res.end('Shared Game Server · Snake + Neon Run + Nostalgic Chess multiplayer is online');
 });
 const wss = new WebSocketServer({ server });
 
@@ -193,6 +222,49 @@ wss.on('connection', ws => {
   ws.on('message', raw => {
     let msg;
     try { msg = JSON.parse(raw.toString()); } catch { return send(ws, { type: 'error', message: 'Invalid message.' }); }
+    if (msg.type === 'chess-create') {
+      if(ws.chessPlayer||ws.player||ws.neonPlayer)return;
+      const room={code:chessCode(),status:'waiting',hostId:null,players:[],ply:0,turn:'w'};
+      const p={id:Math.random().toString(36).slice(2,10),ws,name:String(msg.name||'Player 1').slice(0,18),color:'w'};
+      room.players.push(p);room.hostId=p.id;ws.chessPlayer=p;chessRooms.set(room.code,room);
+      chessSend(ws,{type:'chess-created',room:room.code,playerId:p.id,color:'w'});
+      chessBroadcast(room,chessPublic(room));return;
+    }
+    if (msg.type === 'chess-join') {
+      if(ws.chessPlayer||ws.player||ws.neonPlayer)return;
+      const room=chessRooms.get(String(msg.room||'').toUpperCase());
+      if(!room||room.status!=='waiting'||room.players.length>=2)return chessSend(ws,{type:'error',message:'Chess room not found or full. Check the room code.'});
+      const p={id:Math.random().toString(36).slice(2,10),ws,name:String(msg.name||'Player 2').slice(0,18),color:'b'};
+      room.players.push(p);ws.chessPlayer=p;
+      chessSend(ws,{type:'chess-joined',room:room.code,playerId:p.id,color:'b'});
+      chessBroadcast(room,chessPublic(room));return;
+    }
+    if (msg.type === 'chess-start' && ws.chessPlayer) {
+      const p=ws.chessPlayer,room=[...chessRooms.values()].find(r=>r.players.includes(p));
+      if(!room||room.hostId!==p.id||room.status!=='waiting'||room.players.length!==2)return chessSend(ws,{type:'error',message:'Host can start when both players have joined.'});
+      room.status='playing';room.ply=0;room.turn='w';
+      chessBroadcast(room,{...chessPublic(room,'chess-start'),players:room.players.map(x=>({id:x.id,name:x.name,color:x.color}))});return;
+    }
+    if (msg.type === 'chess-move' && ws.chessPlayer) {
+      const p=ws.chessPlayer,room=[...chessRooms.values()].find(r=>r.players.includes(p));
+      const m=msg.move;
+      if(!room||room.status!=='playing'||p.color!==room.turn||Number(msg.ply)!==room.ply||
+        !m||!Array.isArray(m.from)||!Array.isArray(m.to)||m.from.length!==2||m.to.length!==2||
+        !m.from.every(n=>Number.isInteger(n)&&n>=0&&n<8)||!m.to.every(n=>Number.isInteger(n)&&n>=0&&n<8)||
+        (m.promo&&!['q','r','b','n'].includes(m.promo)))return chessSend(ws,{type:'chess-reject',reason:'Out-of-turn or invalid move. Please resync.'});
+      room.ply++;room.turn=room.turn==='w'?'b':'w';
+      chessBroadcast(room,{type:'chess-move',room:room.code,ply:room.ply,turn:room.turn,playerId:p.id,move:{from:m.from,to:m.to,promo:m.promo||null}});return;
+    }
+    if (msg.type === 'chess-finish' && ws.chessPlayer) {
+      const p=ws.chessPlayer,room=[...chessRooms.values()].find(r=>r.players.includes(p));
+      if(!room||room.status!=='playing')return;
+      room.status='over';room.finishedAt=Date.now();
+      const winner=msg.draw?null:room.players.find(x=>x.id!==p.id);
+      chessBroadcast(room,{...chessPublic(room,'chess-result'),winner:winner?.id||null,reason:String(msg.reason||'Game finished.').slice(0,100)});return;
+    }
+    if (msg.type === 'chess-leave' && ws.chessPlayer) {
+      const p=ws.chessPlayer;ws.chessPlayer=null;chessRemove(p);return;
+    }
     if (msg.type === 'neon-create') {
       if (ws.neonPlayer) return;
       const room = { code: neonCode(), status: 'waiting', hostId: null, seed: Math.floor(Math.random()*999999), startAt: null, players: [] };
@@ -274,8 +346,8 @@ wss.on('connection', ws => {
       const p = ws.player; ws.player = null; removePlayer(p); return;
     }
   });
-  ws.on('close', () => { if (ws.player) removePlayer(ws.player); if (ws.neonPlayer) neonRemove(ws.neonPlayer); });
-  ws.on('error', () => { if (ws.player) removePlayer(ws.player); if (ws.neonPlayer) neonRemove(ws.neonPlayer); });
+  ws.on('close', () => { if (ws.player) removePlayer(ws.player); if (ws.neonPlayer) neonRemove(ws.neonPlayer); if (ws.chessPlayer) chessRemove(ws.chessPlayer); });
+  ws.on('error', () => { if (ws.player) removePlayer(ws.player); if (ws.neonPlayer) neonRemove(ws.neonPlayer); if (ws.chessPlayer) chessRemove(ws.chessPlayer); });
 });
 const heartbeat = setInterval(() => {
   wss.clients.forEach(ws => {
@@ -284,6 +356,7 @@ const heartbeat = setInterval(() => {
   });
   for (const [key, room] of rooms) if (room.status === 'over' && Date.now() - (room.finishedAt || Date.now()) > 300000) rooms.delete(key);
   for (const [key, room] of neonRooms) if (room.status === 'over' && Date.now() - (room.finishedAt || Date.now()) > 300000) neonRooms.delete(key);
+  for (const [key, room] of chessRooms) if (room.status === 'over' && Date.now() - (room.finishedAt || Date.now()) > 300000) chessRooms.delete(key);
 }, 30000);
 server.listen(PORT, '0.0.0.0', () => console.log('Snake server listening on ' + PORT));
 process.on('SIGTERM', () => { clearInterval(heartbeat); rooms.forEach(r => clearInterval(r.timer)); server.close(); });
