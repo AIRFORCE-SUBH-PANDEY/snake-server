@@ -29,7 +29,7 @@ function neonFinishIfReady(room) {
   if (room.status !== 'playing' || !room.players.some(p => p.finished || !p.alive)) return;
   room.status = 'over';
   const eligible = room.players.filter(p => p.alive && !p.finished).sort((a,b) => b.score-a.score);
-  const winner = eligible[0] || null;
+  const winner = eligible[0] || room.players.slice().sort((a,b) => b.score-a.score)[0] || null;
   neonBroadcast(room, { ...neonPublic(room, 'neon-result'), winner: winner?.id || null,
     reason: winner ? winner.name + ' wins!' : 'No survivors — draw!' });
   room.finishedAt = Date.now();
@@ -223,15 +223,16 @@ wss.on('connection', ws => {
       p.lane=Math.max(0,Math.min(2,Number(msg.lane)||0));
       p.score=Math.max(0,Math.floor(Number(msg.score)||0));
       p.alive=msg.alive!==false;
+      // Do not end the room from a throttled movement update: the final score
+      // arrives in neon-finish immediately after the client detects a crash.
       neonBroadcast(room,neonPublic(room));
-      neonFinishIfReady(room);
       return;
     }
     if (msg.type === 'neon-finish' && ws.neonPlayer) {
       const p=ws.neonPlayer, room=[...neonRooms.values()].find(r=>r.players.includes(p));
       if(!room) return;
+      if (room.status !== 'playing' || p.finished) return;
       p.finished=true; p.alive=false; p.score=Math.max(0,Math.floor(Number(msg.score)||0));
-      neonBroadcast(room,neonPublic(room));
       neonFinishIfReady(room);
       return;
     }
