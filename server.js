@@ -75,7 +75,9 @@ function neonRemove(p) {
   } else if (room.status === 'over' && room.players.every(q => q.disconnected)) neonRooms.delete(room.code);
 }
 
-const server = http.createServer((req, res) => {
+const campus = require('./campus-api');
+const server = http.createServer(async (req, res) => {
+  if (await campus(req,res)) return;
   if (req.url === '/health') {
     res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' });
     return res.end(JSON.stringify({
